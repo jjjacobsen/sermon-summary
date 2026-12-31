@@ -1,7 +1,7 @@
 ---
 name: sermon-summary
-description: Generate a concise summary of a dated Cornerstone Presbyterian Church sermon from its YouTube stream and save it to Jonah's Obsidian vault. Use when Jonah asks for a sermon summary for a specific date.
-compatibility: Requires Ruby, yt-dlp, curl, mutool, network access, and access to ~/Documents/obsidian
+description: Generate a concise summary of a dated Cornerstone Presbyterian Church sermon from its YouTube stream and save it as a new note in Jonah's Obsidian vault. Use when Jonah asks for a sermon summary for a specific date.
+compatibility: Requires Ruby, yt-dlp, curl, mutool, network access, and access to ~/Obsidian/Personal (or SERMON_SUMMARY_VAULT_DIR)
 ---
 
 # Sermon Summary
@@ -14,6 +14,10 @@ Require a service date. If the year is omitted, use the most recent occurrence o
 
 Convert the date to `YYYY-MM-DD`
 
+Sermon notes live in `~/Obsidian/Personal/Sermons/` by default. Use `SERMON_SUMMARY_VAULT_DIR` when that environment variable is set, or a directory Jonah explicitly gives in the request, to override it
+
+Never overwrite a note. Before fetching, list existing `YYYY-MM-DD - *.md` files in the target directory. If any exist for the service date, stop and report their paths. Never edit, replace, or move an existing sermon note
+
 ## 1. Fetch the video transcript
 
 From this skill directory, run with a 300-second command timeout:
@@ -22,9 +26,15 @@ From this skill directory, run with a 300-second command timeout:
 ruby scripts/fetch_sermon.rb YYYY-MM-DD
 ```
 
-The script checks videos titled with the requested date and the previous date, then selects the video whose YouTube broadcast date matches the requested service date. This handles livestreams that Cornerstone creates or titles one day early
+If `ruby` or `mutool` is installed through global mise but not on `PATH`, run:
 
-The script downloads and validates the English YouTube captions, downloads the bulletin PDF, extracts its text with `mutool`, and validates the bulletin date. It writes these files only after every step succeeds:
+```bash
+mise exec -- ruby scripts/fetch_sermon.rb YYYY-MM-DD
+```
+
+The script checks videos titled with the requested date and the previous date, including ordinal dates such as `November 1st` and abbreviated month names. It selects a video whose `release_date` or local `release_timestamp` date (`TZ`, default `America/Chicago`) matches the requested service date. This handles streams titled on Saturday for a Sunday service, ordinal titles, and UTC/local date differences
+
+The script downloads and validates the English YouTube captions, downloads the bulletin PDF named in the video description, extracts its text with `mutool`, and verifies that the bulletin date matches the requested service date. It writes these files only after every step succeeds:
 
 ```text
 /tmp/sermon-summary/YYYY-MM-DD/metadata.json
@@ -32,46 +42,49 @@ The script downloads and validates the English YouTube captions, downloads the b
 /tmp/sermon-summary/YYYY-MM-DD/bulletin.txt
 ```
 
-A timeout or nonzero exit is a complete failure. Stop immediately. Do not read files from an earlier run and do not create a sermon note. Do not use local audio transcription, Swift, another PDF workaround, or Bible text as a substitute
+`transcript.txt` groups captions into 30-second blocks prefixed with `[HH:MM:SS]`. A timeout or nonzero exit is a complete failure. Stop immediately. Do not read files from an earlier run and do not create a sermon note. Do not use local audio transcription, Swift, another PDF workaround, or Bible text as a substitute
 
-## 2. Confirm metadata
+## 2. Confirm metadata and bulletin
 
-Read `metadata.json` and `bulletin.txt`. Confirm the sermon title, preacher, series, and passage from the bulletin
+Read `metadata.json` and `bulletin.txt`. Confirm the sermon title, preacher, series, and passage from the bulletin, and note the bulletin's order of service around the sermon (reports or announcements, Scripture reading, prayer of illumination or sermon, closing hymn, creed or confession, Lord's Supper, pastoral prayer)
 
 Stop if any required metadata is unavailable or conflicts with the requested date or transcript. Do not copy bulletin discussion questions or add series context unless Jonah requests them
 
-## 3. Bound the sermon
+## 3. Bound the actual sermon
 
-The transcript contains the full worship service. Select one continuous sermon region with this procedure:
+The transcript contains the full worship service, which can include long guest or ministry reports, announcements, singing, and Lord's Supper reflections that quote the sermon's passage. Bound the sermon manually:
 
-1. Find the announced sermon passage
-2. Find the preacher's transition or opening prayer immediately before the exposition
-3. Use that point as the sermon start
-4. Follow the exposition through its final application
-5. Use the concluding prayer or clear transition to the Lord's Supper as the sermon end
-6. Verify that the selected region contains sustained preaching between the Scripture reading and the next service element
+1. Search `transcript.txt` for the bulletin passage, sermon title themes, preacher's transition to the text, and Scripture reading. Page through matches and surrounding blocks with `read` `offset`/`limit` or line ranges. Never rely on one un-paginated read because file tools can truncate around 50 KB before the sermon
+2. Use the bulletin's order of service and announced preacher to separate the sermon from ministry reports, college or partner reports, announcements, and other speakers' talks. Exclude those reports even when they run many minutes or discuss Scripture
+3. Set the sermon start at the preacher's transition into introducing the announced passage. A short sermon introduction before the public Scripture reading belongs to the sermon, but announcements or guest reports before that transition do not
+4. Follow the exposition through every main point and the final application to the preacher's concluding sermon prayer or closing sentence
+5. Set the sermon end at that concluding sermon prayer's `Amen` or the immediate call to stand and sing, before the next liturgical element (response hymn, creed or confession, Lord's Supper, or pastoral prayer). Do not include the Lord's Supper reflection or pastoral prayer, even when they repeat the sermon's passage or theme
+6. Record the exact start and end `[HH:MM:SS]` markers and verify:
+   - The block immediately before the start is non-sermon liturgy, music, or another speaker's report, and the block immediately after the end is non-sermon liturgy or music
+   - The region contains sustained exposition of the announced passage and its applications by the announced preacher, with no unrelated guest talk inside
+   - The region length is plausible for a sermon (typically about 25 to 60 minutes). Treat this only as a sanity check, never as a fixed time window
 
-Do not use a fixed time window or assume that the sermon is simply the middle of the stream. If either boundary remains uncertain, stop and explain what is uncertain
+If either boundary or the preacher remains uncertain, stop and explain what is uncertain. Read the entire bounded sermon region across all needed pages and summarize only that region
 
-Read and summarize only the bounded sermon region
+## 4. Write a new note
 
-## 4. Write the note
-
-Use the most recent file in `~/Documents/obsidian/Sermons/` as the formatting reference. Save the new note as:
+Use the most recent note in the target sermon directory as the formatting reference. The current reference style has quoted frontmatter strings, a quoted tag list, no metadata block under the title, hyphen `-` separators, and blank lines between list items. Save the new note as:
 
 ```text
-~/Documents/obsidian/Sermons/YYYY-MM-DD - Sermon Title.md
+<sermon directory>/YYYY-MM-DD - Sermon Title.md
 ```
+
+Replace `/` with `-` in the title when building the filename. Check again that neither the target path nor any other `YYYY-MM-DD - *.md` note exists. Never overwrite an existing file: create a new file only. If using the shell to write, use noclobber (`set -o noclobber`) so an existing file cannot be replaced
 
 Use this structure:
 
 ```markdown
 ---
 tags:
-  - sermon
-  - cornerstone
-  - bible-book
-date: YYYY-MM-DD
+  - "sermon"
+  - "cornerstone"
+  - "bible-book"
+date: "YYYY-MM-DD"
 preacher: "Name"
 series: "Series Name"
 passage: "Scripture Reference"
@@ -86,28 +99,31 @@ Two or three sentences stating the sermon's central claim and how the preacher d
 
 ## Key Points
 
-- Three to five concise points with brief explanations
+- **Point label** - Explanation of the point and how the preacher supported it
+
+- **Point label** - Explanation of the next point
 
 ## Key Scriptures
 
-- **Reference** - how the preacher used it
+- **Reference** - How the preacher used it
 
 ## Application
 
 1. One to three applications urged by the preacher
 ```
 
-Target 400 to 700 words
+Target 400 to 700 words in the note body
 
 ## Accuracy rules
 
-- Create the note only after the fetch script exits successfully and all three output files exist
-- Use only claims supported by the sermon transcript
-- Distinguish the preacher's message from the surrounding liturgy
+- Create the note only after the fetch script exits successfully, all three output files exist, and the target note does not already exist
+- Never overwrite, rename, or edit an existing note in the sermon directory
+- Use only claims supported by the bounded sermon transcript
+- Distinguish the preacher's sermon from announcements, ministry reports, and surrounding liturgy
 - Include only Scripture passages used in the sermon
 - Do not add outside theological explanation
 - Do not invent quotations. Paraphrase when auto-generated captions are unclear
 - Do not repeat frontmatter metadata in the note body
 - Quote every frontmatter string value so values containing a colon remain valid YAML
 - Do not add sections beyond the fixed structure unless Jonah requests them
-- Match Jonah's vault style. Use no em dashes or semicolons, and omit the final period from each paragraph or list item
+- Match the most recent vault note's style. Use no em dashes or semicolons, and omit the final period from each paragraph or list item

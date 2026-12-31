@@ -6,9 +6,15 @@ require "fileutils"
 require "json"
 require "open3"
 
+ENV["TZ"] ||= "America/Chicago"
+
 CHANNEL_URL = "https://www.youtube.com/@cornerstonepresfranklin/streams"
-MONTHS = Date::MONTHNAMES.compact.join("|")
-DATE_PATTERN = /\b(#{MONTHS})\s+(\d{1,2}),\s+(\d{4})\b/
+MONTH_NUMBERS = (1..12).each_with_object({}) do |month, numbers|
+  numbers[Date::MONTHNAMES[month].downcase] = month
+  numbers[Date::ABBR_MONTHNAMES[month].downcase] = month
+end
+MONTH_PATTERN = MONTH_NUMBERS.keys.map { |name| Regexp.escape(name) }.sort_by(&:length).reverse.join("|")
+DATE_PATTERN = /\b(#{MONTH_PATTERN})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/i
 YTDLP_NETWORK_ARGS = ["--socket-timeout", "15", "--retries", "3"]
 CURL_NETWORK_ARGS = [
   "--fail",
@@ -26,20 +32,29 @@ def run!(*command)
   return stdout if status.success?
 
   warn stderr
-  abort "Command failed: #{command.join(" ")}"
+  abort "Command failed: #{command.first}"
 end
 
 def run_visible!(*command)
   return if system(*command)
 
-  abort "Command failed: #{command.join(" ")}"
+  abort "Command failed: #{command.first}"
 end
 
 def date_from_title(title)
   match = title.match(DATE_PATTERN)
   return unless match
 
-  Date.strptime("#{match[1]} #{match[2]} #{match[3]}", "%B %d %Y")
+  Date.new(match[3].to_i, MONTH_NUMBERS.fetch(match[1].downcase), match[2].to_i)
+rescue Date::Error
+  nil
+end
+
+def broadcast_dates(info)
+  dates = []
+  dates << Time.at(info["release_timestamp"]).getlocal.to_date if info["release_timestamp"]
+  dates << Date.strptime(info["release_date"], "%Y%m%d") if info["release_date"]
+  dates
 end
 
 def caption_url(info)
@@ -51,14 +66,20 @@ def caption_url(info)
 end
 
 def bulletin_url(info)
-  info["description"]&.match(%r{https?://\S+\.pdf(?:\?\S*)?})&.to_s ||
+  description = info["description"].to_s
+  description[/Bulletin:\s*(https?:\/\/[^\s<>]+\.pdf(?:\?[^\s<>]*)?)/i, 1] ||
+    description[%r{(https?://[^\s<>]+\.pdf(?:\?[^\s<>]*)?)}, 1] ||
     abort("The video description does not contain a bulletin PDF")
 end
 
 def bulletin_has_date?(text, date)
-  heading = text[0, 2_000]
-  heading.include?(date.strftime("%-d %B %Y")) ||
-    heading.include?(date.strftime("%B %-d, %Y"))
+  heading = text[0, 5_000].gsub(/\s+/, " ")
+  months = [Date::MONTHNAMES[date.month], Date::ABBR_MONTHNAMES[date.month]].uniq
+  months.any? do |month|
+    month_pattern = Regexp.escape(month)
+    heading.match?(/\b#{month_pattern}\.?\s+0?#{date.day}(?:st|nd|rd|th)?\s*,?\s+#{date.year}\b/i) ||
+      heading.match?(/\b0?#{date.day}(?:st|nd|rd|th)?\s+#{month_pattern}\.?\s*,?\s+#{date.year}\b/i)
+  end
 end
 
 def timestamp_seconds(timestamp)
@@ -66,9 +87,15 @@ def timestamp_seconds(timestamp)
   (hours * 3_600) + (minutes * 60) + seconds
 end
 
+def format_timestamp(seconds)
+  format("%02d:%02d:%02d", seconds / 3600, (seconds % 3600) / 60, seconds % 60)
+end
+
 def parse_vtt(path)
   emitted = []
-  lines = []
+  segments = []
+  segment_start = nil
+  segment_words = []
 
   File.read(path).split(/\r?\n\r?\n/).each do |block|
     block_lines = block.lines.map(&:strip)
@@ -90,10 +117,20 @@ def parse_vtt(path)
     next if new_words.empty?
 
     emitted.concat(new_words)
-    lines << "[#{start_time}] #{new_words.join(" ")}"
+    cue_seconds = timestamp_seconds(start_time).floor
+    if segment_start && cue_seconds - segment_start >= 30
+      segments << [segment_start, segment_words]
+      segment_start = nil
+      segment_words = []
+    end
+    segment_start ||= cue_seconds
+    segment_words.concat(new_words)
   end
 
-  lines
+  segments << [segment_start, segment_words] if segment_start
+  segments.map do |start_seconds, words|
+    "[#{format_timestamp(start_seconds)}] #{words.join(" ")}"
+  end
 end
 
 def main
@@ -135,16 +172,20 @@ def main
   end
 
   matches = resolved.select do |_entry, info|
-    info["release_date"] && Date.strptime(info["release_date"], "%Y%m%d") == requested_date
+    broadcast_dates(info).include?(requested_date)
   end
 
-  abort "No stream was broadcast on #{requested_date.iso8601}" if matches.empty?
-  abort "Multiple streams were broadcast on #{requested_date.iso8601}" if matches.length > 1
+  if matches.empty?
+    abort "No stream was broadcast on #{requested_date.iso8601} (checked #{candidates.length} dated candidates)"
+  end
+  if matches.length > 1
+    choices = matches.map { |entry, info| "#{entry.fetch("title")} (#{info.fetch("webpage_url")})" }.join("\n")
+    abort "Multiple streams match #{requested_date.iso8601}:\n#{choices}"
+  end
 
   _entry, info = matches.first
   video_url = info.fetch("webpage_url")
-  release_date = Date.strptime(info.fetch("release_date"), "%Y%m%d")
-  abort "Resolved broadcast date does not match #{requested_date.iso8601}" unless release_date == requested_date
+  puts "Selected broadcast on #{requested_date.iso8601}: #{info.fetch("title")}"
 
   source_vtt_path = File.join(output_dir, "source.en.vtt")
   puts "Downloading YouTube captions for #{video_url}..."
@@ -158,7 +199,7 @@ def main
   transcript = parse_vtt(source_vtt_path)
   abort "YouTube returned an empty transcript" if transcript.empty?
 
-  last_timestamp = transcript.last.match(/\A\[(\d{2}:\d{2}:\d{2}\.\d{3})\]/)[1]
+  last_timestamp = transcript.last.match(/\A\[(\d{2}:\d{2}:\d{2})\]/)[1]
   if timestamp_seconds(last_timestamp) < info.fetch("duration") * 0.75
     abort "YouTube returned an incomplete transcript"
   end
